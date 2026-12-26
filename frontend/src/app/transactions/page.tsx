@@ -7,8 +7,11 @@ import { useAccounts } from '@/lib/accounts-context';
 import {
   listTransactions,
   deleteTransaction,
-  type TransactionFilters,
 } from '@/lib/transactions';
+import {
+  downloadTransactionsCsv,
+  type TransactionExportFilters,
+} from '@/lib/csv';
 import { listCategories } from '@/lib/categories';
 import {
   listLabels,
@@ -63,6 +66,7 @@ function TransactionsPageInner() {
   const [page, setPage] = useState(1);
   const [showCreate, setShowCreate] = useState(false);
   const [showImport, setShowImport] = useState(false);
+  const [exporting, setExporting] = useState(false);
   const [editing, setEditing] = useState<Transaction | null>(null);
   const [deleting, setDeleting] = useState<Transaction | null>(null);
 
@@ -93,6 +97,19 @@ function TransactionsPageInner() {
     setLabelId(urlLabelId);
     setPage(1);
   }
+  // The list and the CSV export share these, so the file holds the rows the
+  // list shows across all of its pages.
+  const filters = useMemo(() => {
+    const active: TransactionExportFilters = {};
+    if (accountId) active.accountId = accountId;
+    if (categoryId) active.categoryId = categoryId;
+    if (type) active.type = type;
+    if (labelId) active.labelId = labelId;
+    if (recurringId) active.recurringId = recurringId;
+    if (dateFrom) active.dateFrom = dateFrom;
+    if (dateTo) active.dateTo = dateTo;
+    return active;
+  }, [accountId, categoryId, type, labelId, recurringId, dateFrom, dateTo]);
   // Bumped to force a re-fetch after a mutation.
   const [reloadKey, setReloadKey] = useState(0);
 
@@ -149,15 +166,7 @@ function TransactionsPageInner() {
 
   useEffect(() => {
     let cancelled = false;
-    const filters: TransactionFilters = { page, limit: PAGE_SIZE };
-    if (accountId) filters.accountId = accountId;
-    if (categoryId) filters.categoryId = categoryId;
-    if (type) filters.type = type;
-    if (labelId) filters.labelId = labelId;
-    if (recurringId) filters.recurringId = recurringId;
-    if (dateFrom) filters.dateFrom = dateFrom;
-    if (dateTo) filters.dateTo = dateTo;
-    listTransactions(filters)
+    listTransactions({ ...filters, page, limit: PAGE_SIZE })
       .then((res) => {
         if (cancelled) return;
         setTransactions(res.data);
@@ -177,17 +186,7 @@ function TransactionsPageInner() {
     return () => {
       cancelled = true;
     };
-  }, [
-    page,
-    accountId,
-    categoryId,
-    type,
-    labelId,
-    recurringId,
-    dateFrom,
-    dateTo,
-    reloadKey,
-  ]);
+  }, [page, filters, reloadKey]);
 
   async function afterMutation() {
     setShowCreate(false);
@@ -214,6 +213,17 @@ function TransactionsPageInner() {
     }
   }
 
+  async function handleExportCsv() {
+    setExporting(true);
+    try {
+      await downloadTransactionsCsv(filters, 'transactions.csv');
+    } catch (err) {
+      showErrorToast(err instanceof Error ? err.message : 'Export failed');
+    } finally {
+      setExporting(false);
+    }
+  }
+
   function signedAmount(t: Transaction): string {
     if (t.type === 'income') return `+${formatCents(t.amountCents)}`;
     if (t.type === 'expense') return `-${formatCents(t.amountCents)}`;
@@ -224,10 +234,10 @@ function TransactionsPageInner() {
 
   return (
     <div className="max-w-4xl mx-auto px-4 py-8 md:px-8 md:py-10">
-      <div className="flex items-center justify-between mb-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 mb-6">
         <h1 className="page-title">Transactions</h1>
         {!showCreate && !editing && !showImport && (
-          <div className="flex gap-3">
+          <div className="flex flex-wrap gap-3">
             <button
               onClick={() => setShowImport(true)}
               disabled={!canAdd}
@@ -235,6 +245,13 @@ function TransactionsPageInner() {
               className="btn-secondary"
             >
               Import CSV
+            </button>
+            <button
+              onClick={handleExportCsv}
+              disabled={exporting}
+              className="btn-secondary"
+            >
+              {exporting ? 'Exporting…' : 'Export CSV'}
             </button>
             <button
               onClick={() => setShowCreate(true)}

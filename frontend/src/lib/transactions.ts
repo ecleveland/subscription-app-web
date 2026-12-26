@@ -54,7 +54,9 @@ export interface TransactionInput {
   reimbursement?: ReimbursementInput | null;
 }
 
-function toQuery(filters: TransactionFilters): string {
+/** Build the query string for a set of filters, leaving empty ones out. The
+ *  list and the CSV export share it. */
+export function toQuery(filters: TransactionFilters): string {
   const params = new URLSearchParams();
   for (const [key, value] of Object.entries(filters)) {
     if (value !== undefined && value !== '' && value !== null) {

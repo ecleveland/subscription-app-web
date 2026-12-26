@@ -1,5 +1,7 @@
 import {
+  businessExportFilename,
   downloadSubscriptionsCsv,
+  downloadTransactionsCsv,
   parseCsv,
   parseAmountToCents,
   deriveImportRows,
@@ -8,7 +10,7 @@ import {
 
 const OriginalURL = globalThis.URL;
 
-describe('downloadSubscriptionsCsv', () => {
+describe('CSV downloads', () => {
   let fetchMock: ReturnType<typeof vi.fn>;
   let createElementSpy: ReturnType<typeof vi.spyOn>;
   let appendChildSpy: ReturnType<typeof vi.spyOn>;
@@ -23,6 +25,8 @@ describe('downloadSubscriptionsCsv', () => {
   } as unknown as HTMLAnchorElement;
 
   beforeEach(() => {
+    mockAnchor.download = '';
+    vi.mocked(mockAnchor.click).mockClear();
     fetchMock = vi.fn();
     vi.stubGlobal('fetch', fetchMock);
 
@@ -54,49 +58,184 @@ describe('downloadSubscriptionsCsv', () => {
     localStorage.clear();
   });
 
-  it('should call fetch with correct URL and auth header', async () => {
-    fetchMock.mockResolvedValue({
+  function csvResponse() {
+    return {
       ok: true,
+      status: 200,
       blob: () => Promise.resolve(new Blob(['csv-data'])),
-    });
+    };
+  }
 
-    await downloadSubscriptionsCsv('sortBy=name&sortOrder=asc');
+  function mockCsv() {
+    fetchMock.mockResolvedValue(csvResponse());
+  }
 
-    expect(fetchMock).toHaveBeenCalledWith(
-      expect.stringContaining('/subscriptions/export?sortBy=name&sortOrder=asc'),
+  function mockExpiredTokenThenCsv() {
+    fetchMock
+      .mockResolvedValueOnce({ ok: false, status: 401 })
+      .mockResolvedValueOnce({
+        ok: true,
+        json: () => Promise.resolve({ access_token: 'new-token' }),
+      })
+      .mockResolvedValueOnce(csvResponse());
+  }
+
+  function expectRetriedWithNewToken(path: string) {
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(fetchMock.mock.calls[1][0]).toMatch(/\/auth\/refresh$/);
+    expect(fetchMock.mock.calls[2]).toEqual([
+      expect.stringContaining(path),
       expect.objectContaining({
-        headers: expect.objectContaining({
-          Authorization: 'Bearer test-token',
-        }),
+        headers: expect.objectContaining({ Authorization: 'Bearer new-token' }),
       }),
-    );
-  });
+    ]);
+  }
 
-  it('should create and click a download link', async () => {
-    fetchMock.mockResolvedValue({
-      ok: true,
-      blob: () => Promise.resolve(new Blob(['csv-data'])),
+  describe('downloadSubscriptionsCsv', () => {
+    it('should call fetch with correct URL and auth header', async () => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        blob: () => Promise.resolve(new Blob(['csv-data'])),
+      });
+
+      await downloadSubscriptionsCsv('sortBy=name&sortOrder=asc');
+
+      expect(fetchMock).toHaveBeenCalledWith(
+        expect.stringContaining('/subscriptions/export?sortBy=name&sortOrder=asc'),
+        expect.objectContaining({
+          headers: expect.objectContaining({
+            Authorization: 'Bearer test-token',
+          }),
+        }),
+      );
     });
 
-    await downloadSubscriptionsCsv('');
+    it('should create and click a download link', async () => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        blob: () => Promise.resolve(new Blob(['csv-data'])),
+      });
 
-    expect(createElementSpy).toHaveBeenCalledWith('a');
-    expect(mockAnchor.download).toBe('subscriptions.csv');
-    expect(mockAnchor.click).toHaveBeenCalled();
-    expect(appendChildSpy).toHaveBeenCalledWith(mockAnchor);
-    expect(removeChildSpy).toHaveBeenCalledWith(mockAnchor);
-    expect(revokeObjectURLMock).toHaveBeenCalledWith('blob:test');
-  });
+      await downloadSubscriptionsCsv('');
 
-  it('should throw on non-ok response', async () => {
-    fetchMock.mockResolvedValue({
-      ok: false,
-      status: 401,
+      expect(createElementSpy).toHaveBeenCalledWith('a');
+      expect(mockAnchor.download).toBe('subscriptions.csv');
+      expect(mockAnchor.click).toHaveBeenCalled();
+      expect(appendChildSpy).toHaveBeenCalledWith(mockAnchor);
+      expect(removeChildSpy).toHaveBeenCalledWith(mockAnchor);
+      expect(revokeObjectURLMock).toHaveBeenCalledWith('blob:test');
     });
 
-    await expect(downloadSubscriptionsCsv('')).rejects.toThrow(
-      'Export failed: 401',
-    );
+    it('should throw on non-ok response', async () => {
+      fetchMock.mockResolvedValue({
+        ok: false,
+        status: 500,
+        json: () => Promise.resolve({ message: 'Export is down' }),
+      });
+
+      await expect(downloadSubscriptionsCsv('')).rejects.toThrow(
+        'Export is down',
+      );
+      expect(mockAnchor.click).not.toHaveBeenCalled();
+    });
+
+    it('refreshes an expired token and downloads with the new one', async () => {
+      mockExpiredTokenThenCsv();
+
+      await downloadSubscriptionsCsv('sortBy=name');
+
+      expectRetriedWithNewToken('/subscriptions/export?sortBy=name');
+      expect(mockAnchor.download).toBe('subscriptions.csv');
+      expect(mockAnchor.click).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  describe('downloadTransactionsCsv', () => {
+    function requestedUrl(): URL {
+      return new OriginalURL(fetchMock.mock.calls[0][0]);
+    }
+
+    it('requests the export with the filters and no page or limit', async () => {
+      mockCsv();
+
+      await downloadTransactionsCsv({
+        accountId: 'a1',
+        type: 'expense',
+        labelId: 'any',
+        dateFrom: '2026-01-01',
+        dateTo: '2026-12-31',
+        cleared: false,
+      });
+
+      expect(requestedUrl().pathname).toMatch(/\/transactions\/export\.csv$/);
+      expect(Object.fromEntries(requestedUrl().searchParams)).toEqual({
+        accountId: 'a1',
+        type: 'expense',
+        labelId: 'any',
+        dateFrom: '2026-01-01',
+        dateTo: '2026-12-31',
+        cleared: 'false',
+      });
+    });
+
+    it('leaves empty filters out of the query', async () => {
+      mockCsv();
+
+      await downloadTransactionsCsv({ accountId: '', categoryId: undefined });
+
+      expect(fetchMock.mock.calls[0][0]).toMatch(/\/transactions\/export\.csv$/);
+    });
+
+    it('saves as transactions.csv by default', async () => {
+      mockCsv();
+
+      await downloadTransactionsCsv({});
+
+      expect(mockAnchor.download).toBe('transactions.csv');
+      expect(mockAnchor.click).toHaveBeenCalledTimes(1);
+      expect(revokeObjectURLMock).toHaveBeenCalledWith('blob:test');
+    });
+
+    it('saves under the given filename', async () => {
+      mockCsv();
+
+      await downloadTransactionsCsv({ labelId: 'l1' }, 'business-etsy-2026.csv');
+
+      expect(mockAnchor.download).toBe('business-etsy-2026.csv');
+    });
+
+    it('rejects with the API message and saves nothing on a non-ok response', async () => {
+      fetchMock.mockResolvedValue({
+        ok: false,
+        status: 400,
+        json: () => Promise.resolve({ message: 'Invalid labelId' }),
+      });
+
+      await expect(downloadTransactionsCsv({ labelId: 'x' })).rejects.toThrow(
+        'Invalid labelId',
+      );
+      expect(mockAnchor.click).not.toHaveBeenCalled();
+    });
+
+    it('refreshes an expired token and downloads with the new one', async () => {
+      mockExpiredTokenThenCsv();
+
+      await downloadTransactionsCsv({ labelId: 'any' });
+
+      expectRetriedWithNewToken('/transactions/export.csv?labelId=any');
+      expect(mockAnchor.click).toHaveBeenCalledTimes(1);
+    });
+  });
+});
+
+describe('businessExportFilename', () => {
+  it.each([
+    ['a plain name', 'Etsy', 'business-etsy-2026.csv'],
+    ['spaces and punctuation', "  Kiln & Clay, Co.'s ", 'business-kiln-clay-co-s-2026.csv'],
+    ['All business', undefined, 'business-all-2026.csv'],
+    ['a name with nothing to slug', '!!!', 'business-label-2026.csv'],
+  ])('names the file for %s', (_case, name, expected) => {
+    expect(businessExportFilename(name, 2026)).toBe(expected);
   });
 });
 

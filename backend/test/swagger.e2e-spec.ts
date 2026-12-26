@@ -38,6 +38,7 @@ describe('Swagger / OpenAPI (e2e)', () => {
       '/api/users/me/change-password',
       '/api/subscriptions',
       '/api/subscriptions/{id}',
+      '/api/transactions/export.csv',
       '/api/admin/users',
       '/api/admin/users/{id}',
     ];

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import fs from 'fs';
 import { uniqueName } from './helpers';
 import { addExpense, createAccount } from './actions';
 
@@ -81,5 +82,23 @@ test.describe('Business page', () => {
     await expect(
       page.getByRole('list', { name: 'Reimbursed expenses' }),
     ).toContainText(payee);
+
+    // Export the year with this test's label still selected.
+    const downloadPromise = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Export year' }).click();
+    const download = await downloadPromise;
+
+    const slug = label.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    expect(download.suggestedFilename()).toBe(
+      `business-${slug}-${new Date().getUTCFullYear()}.csv`,
+    );
+
+    const content = fs.readFileSync(await download.path(), 'utf-8');
+    const lines = content.split('\r\n');
+    expect(lines[0]).toBe(
+      'Date,Payee,Category,Amount,Label,Reimbursement Status,Reimbursed Date,Notes,Account',
+    );
+    expect(lines.find((line) => line.includes(payee))).toContain('reimbursed');
+    expect(content).not.toContain(personalPayee);
   });
 });
