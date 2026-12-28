@@ -1,4 +1,5 @@
-const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:3011/api';
+import { apiRequest } from './api';
+import { toQuery, type TransactionFilters } from './transactions';
 
 export interface ParsedCsv {
   headers: string[];
@@ -203,30 +204,49 @@ export function deriveImportRows(
   });
 }
 
-export async function downloadSubscriptionsCsv(
-  queryParams: string,
+/** Fetch a CSV from the API and save it under the given filename. */
+export async function downloadCsv(
+  path: string,
+  filename: string,
 ): Promise<void> {
-  const token = localStorage.getItem('token');
-  const res = await fetch(
-    `${API_URL}/subscriptions/export${queryParams ? `?${queryParams}` : ''}`,
-    {
-      headers: {
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-    },
-  );
-
-  if (!res.ok) {
-    throw new Error(`Export failed: ${res.status}`);
-  }
-
+  const res = await apiRequest(path);
   const blob = await res.blob();
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
-  a.download = 'subscriptions.csv';
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   document.body.removeChild(a);
   URL.revokeObjectURL(url);
+}
+
+export function downloadSubscriptionsCsv(queryParams: string): Promise<void> {
+  return downloadCsv(
+    `/subscriptions/export${queryParams ? `?${queryParams}` : ''}`,
+    'subscriptions.csv',
+  );
+}
+
+// The export returns every matching row, and the API rejects page and limit.
+export type TransactionExportFilters = Omit<TransactionFilters, 'page' | 'limit'>;
+
+export function downloadTransactionsCsv(
+  filters: TransactionExportFilters,
+  filename = 'transactions.csv',
+): Promise<void> {
+  return downloadCsv(`/transactions/export.csv${toQuery(filters)}`, filename);
+}
+
+/** Name a Business page export. No label name means every label. */
+export function businessExportFilename(
+  labelName: string | undefined,
+  year: number,
+): string {
+  if (labelName === undefined) return `business-all-${year}.csv`;
+  const slug = labelName
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-|-$/g, '');
+  return `business-${slug || 'label'}-${year}.csv`;
 }

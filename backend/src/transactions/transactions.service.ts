@@ -17,12 +17,19 @@ import { CreateTransactionDto } from './dto/create-transaction.dto';
 import { ReimbursementDto } from './dto/reimbursement.dto';
 import { UpdateTransactionDto } from './dto/update-transaction.dto';
 import { QueryTransactionDto } from './dto/query-transaction.dto';
+import { ExportTransactionsQueryDto } from './dto/export-transactions-query.dto';
 import { ImportTransactionsDto } from './dto/import-transactions.dto';
 import type {
   ImportResult,
   ImportRowError,
 } from './interfaces/import-result.interface';
 import { parseAmountToCents } from './csv-import.util';
+import {
+  CSV_EXPORT_HEADER,
+  CsvExportNames,
+  CsvExportTransaction,
+  toCsvRow,
+} from './csv-export.util';
 import { AccountsService } from '../accounts/accounts.service';
 import type { AccountDocument } from '../accounts/schemas/account.schema';
 import { CategoriesService } from '../categories/categories.service';
@@ -305,44 +312,7 @@ export class TransactionsService {
     householdId: string,
     query: QueryTransactionDto,
   ): Promise<PaginatedTransactions> {
-    const filter: Record<string, unknown> = {
-      householdId: new Types.ObjectId(householdId),
-    };
-    if (query.accountId) {
-      filter.accountId = new Types.ObjectId(query.accountId);
-    }
-    if (query.categoryId) {
-      filter.categoryId = new Types.ObjectId(query.categoryId);
-    }
-    if (query.recurringId) {
-      filter.recurringId = new Types.ObjectId(query.recurringId);
-    }
-    if (query.labelId) {
-      filter.labelId = labelFilterValue(query.labelId);
-    }
-    if (query.type) {
-      filter.type = query.type;
-    }
-    if (query.cleared !== undefined) {
-      filter.cleared = query.cleared;
-    }
-    if (query.dateFrom || query.dateTo) {
-      const range: Record<string, Date> = {};
-      if (query.dateFrom) range.$gte = new Date(query.dateFrom);
-      if (query.dateTo) {
-        // A date-only dateTo means the whole UTC day, so a transaction stored
-        // later that day, as a datetime or a CSV import, still matches. A
-        // dateTo with a time is an inclusive bound at that instant.
-        if (DATE_ONLY.test(query.dateTo)) {
-          const nextDay = new Date(`${query.dateTo}T00:00:00.000Z`);
-          nextDay.setUTCDate(nextDay.getUTCDate() + 1);
-          range.$lt = nextDay;
-        } else {
-          range.$lte = new Date(query.dateTo);
-        }
-      }
-      filter.date = range;
-    }
+    const filter = this.buildListFilter(householdId, query);
 
     const page = query.page ?? 1;
     const limit = query.limit ?? 20;
@@ -366,6 +336,21 @@ export class TransactionsService {
         hasNextPage: limit === 0 ? false : page < totalPages,
       },
     };
+  }
+
+  /**
+   * Every transaction the list filters match, oldest first, as CSV chunks. The
+   * name lookups run before this resolves, so a failure there is an ordinary
+   * exception and not a broken download. They include archived entries, so old
+   * rows keep their names. A label id matches that label only, not the labels
+   * under it.
+   */
+  async exportCsv(
+    householdId: string,
+    query: ExportTransactionsQueryDto,
+  ): Promise<AsyncGenerator<string>> {
+    const names = await this.loadExportNames(householdId);
+    return this.csvChunks(householdId, query, names);
   }
 
   /**
@@ -985,6 +970,101 @@ export class TransactionsService {
   }
 
   // --- helpers -------------------------------------------------------------
+
+  // The Mongo filter for the list query params, shared by findAll and
+  // exportCsv so the export always holds the rows the list shows.
+  private buildListFilter(
+    householdId: string,
+    query: ExportTransactionsQueryDto,
+  ): Record<string, unknown> {
+    const filter: Record<string, unknown> = {
+      householdId: new Types.ObjectId(householdId),
+    };
+    if (query.accountId) {
+      filter.accountId = new Types.ObjectId(query.accountId);
+    }
+    if (query.categoryId) {
+      filter.categoryId = new Types.ObjectId(query.categoryId);
+    }
+    if (query.recurringId) {
+      filter.recurringId = new Types.ObjectId(query.recurringId);
+    }
+    if (query.labelId) {
+      filter.labelId = labelFilterValue(query.labelId);
+    }
+    if (query.type) {
+      filter.type = query.type;
+    }
+    if (query.cleared !== undefined) {
+      filter.cleared = query.cleared;
+    }
+    if (query.dateFrom || query.dateTo) {
+      const range: Record<string, Date> = {};
+      if (query.dateFrom) range.$gte = new Date(query.dateFrom);
+      if (query.dateTo) {
+        // A date-only dateTo means the whole UTC day, so a transaction stored
+        // later that day, as a datetime or a CSV import, still matches. A
+        // dateTo with a time is an inclusive bound at that instant.
+        if (DATE_ONLY.test(query.dateTo)) {
+          const nextDay = new Date(`${query.dateTo}T00:00:00.000Z`);
+          nextDay.setUTCDate(nextDay.getUTCDate() + 1);
+          range.$lt = nextDay;
+        } else {
+          range.$lte = new Date(query.dateTo);
+        }
+      }
+      filter.date = range;
+    }
+    return filter;
+  }
+
+  // The header, then one chunk per row. Rows come from a cursor so a large
+  // ledger is never held in memory.
+  private async *csvChunks(
+    householdId: string,
+    query: ExportTransactionsQueryDto,
+    names: CsvExportNames,
+  ): AsyncGenerator<string> {
+    yield `${CSV_EXPORT_HEADER}\r\n`;
+
+    const cursor = this.transactionModel
+      .find(this.buildListFilter(householdId, query))
+      .sort({ date: 1, _id: 1 })
+      .lean()
+      .cursor();
+    try {
+      for await (const tx of cursor) {
+        yield `${toCsvRow(tx as unknown as CsvExportTransaction, names)}\r\n`;
+      }
+    } finally {
+      // A Mongoose cursor has no return method, so leaving the loop early does
+      // not close it. A failed close is only logged, because throwing here
+      // would hide a read error or break a download that has every row.
+      try {
+        await cursor.close();
+      } catch (error: unknown) {
+        this.logger.warn(
+          { householdId, err: error },
+          'Closing the CSV export cursor failed',
+        );
+      }
+    }
+  }
+
+  private async loadExportNames(householdId: string): Promise<CsvExportNames> {
+    const [categories, labels, accounts] = await Promise.all([
+      this.categoriesService.listCategories(householdId, true),
+      this.labelsService.list(householdId, true),
+      this.accountsService.findAll(householdId, true),
+    ]);
+    const byId = (docs: { _id: Types.ObjectId; name: string }[]) =>
+      new Map(docs.map((doc) => [doc._id.toString(), doc.name]));
+    return {
+      categories: byId(categories),
+      labels: byId(labels),
+      accounts: byId(accounts),
+    };
+  }
 
   // Normalize a desired transaction state: clear the reference that doesn't
   // apply to the type so a type switch can't carry a stale category/transfer.

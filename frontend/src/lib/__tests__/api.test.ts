@@ -1,4 +1,9 @@
-import { apiFetch, setAccessToken, clearStoredAuth } from '../api';
+import {
+  apiFetch,
+  apiRequest,
+  setAccessToken,
+  clearStoredAuth,
+} from '../api';
 
 describe('apiFetch', () => {
   const mockFetch = vi.fn();
@@ -371,6 +376,104 @@ describe('apiFetch', () => {
         method: 'POST',
         body: JSON.stringify({ name: 'test' }),
       }),
+    );
+  });
+});
+
+describe('apiRequest', () => {
+  const mockFetch = vi.fn();
+  const realLocation = window.location;
+
+  beforeEach(() => {
+    mockFetch.mockReset();
+    global.fetch = mockFetch;
+    window.localStorage.clear();
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    Object.defineProperty(window, 'location', {
+      value: realLocation,
+      writable: true,
+      configurable: true,
+    });
+  });
+
+  it('returns the ok Response without reading its body', async () => {
+    window.localStorage.setItem('token', 'my-jwt');
+    const res = new Response('a,b\r\n', { status: 200 });
+    mockFetch.mockResolvedValue(res);
+
+    const result = await apiRequest('/transactions/export.csv');
+
+    expect(result).toBe(res);
+    expect(result.bodyUsed).toBe(false);
+    expect(mockFetch).toHaveBeenCalledWith(
+      expect.stringMatching(/\/transactions\/export\.csv$/),
+      expect.objectContaining({
+        headers: expect.objectContaining({ Authorization: 'Bearer my-jwt' }),
+      }),
+    );
+  });
+
+  it('refreshes once on a 401 and retries with the new token', async () => {
+    window.localStorage.setItem('token', 'expired-jwt');
+    const retried = new Response('a,b\r\n', { status: 200 });
+    mockFetch
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ access_token: 'new-jwt' }))
+      .mockResolvedValueOnce(retried);
+
+    const result = await apiRequest('/transactions/export.csv');
+
+    expect(result).toBe(retried);
+    expect(result.bodyUsed).toBe(false);
+    expect(mockFetch).toHaveBeenCalledTimes(3);
+    expect(mockFetch.mock.calls[1][0]).toMatch(/\/auth\/refresh$/);
+    expect(mockFetch.mock.calls[2][0]).toBe(mockFetch.mock.calls[0][0]);
+    expect(mockFetch.mock.calls[2][1].headers.Authorization).toBe('Bearer new-jwt');
+    expect(window.localStorage.getItem('token')).toBe('new-jwt');
+  });
+
+  it('clears auth and redirects to login when the refresh fails', async () => {
+    Object.defineProperty(window, 'location', {
+      value: { pathname: '/business', search: '', href: '', protocol: 'http:' },
+      writable: true,
+      configurable: true,
+    });
+    window.localStorage.setItem('token', 'expired-jwt');
+    mockFetch.mockImplementation(async () => new Response(null, { status: 401 }));
+
+    await expect(apiRequest('/transactions/export.csv')).rejects.toThrow(
+      'Session expired. Please log in again.',
+    );
+
+    // The original request and the refresh. Nothing is retried.
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(window.localStorage.getItem('token')).toBeNull();
+    expect(window.location.href).toBe('/login?redirect=%2Fbusiness');
+  });
+
+  it('throws the API message when the retry is not ok', async () => {
+    window.localStorage.setItem('token', 'expired-jwt');
+    mockFetch
+      .mockResolvedValueOnce(new Response(null, { status: 401 }))
+      .mockResolvedValueOnce(Response.json({ access_token: 'new-jwt' }))
+      .mockResolvedValueOnce(
+        Response.json({ message: 'Export is down' }, { status: 500 }),
+      );
+
+    await expect(apiRequest('/transactions/export.csv')).rejects.toThrow(
+      'Export is down',
+    );
+    expect(window.localStorage.getItem('token')).toBe('new-jwt');
+  });
+
+  it('throws the status when an error body has no message', async () => {
+    mockFetch.mockResolvedValue(new Response('oops', { status: 502 }));
+
+    await expect(apiRequest('/transactions/export.csv')).rejects.toThrow(
+      'API error: 502',
     );
   });
 });

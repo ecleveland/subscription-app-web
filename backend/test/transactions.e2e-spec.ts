@@ -1,5 +1,7 @@
 import { INestApplication } from '@nestjs/common';
 import { getModelToken } from '@nestjs/mongoose';
+import { createServer, get, IncomingMessage, Server } from 'http';
+import type { AddressInfo } from 'net';
 import { Model, Types } from 'mongoose';
 import request from 'supertest';
 import { App } from 'supertest/types';
@@ -9,6 +11,7 @@ import { HouseholdsService } from '../src/households/households.service';
 import { Category } from '../src/categories/schemas/category.schema';
 import { Transaction } from '../src/transactions/schemas/transaction.schema';
 import { Account } from '../src/accounts/schemas/account.schema';
+import { LabelsService } from '../src/labels/labels.service';
 
 /** Decode the `sub` (userId) claim from a JWT access token. */
 async function createAccount(
@@ -353,6 +356,13 @@ describe('Transactions (e2e)', () => {
         const d = t.date.slice(0, 10);
         expect(d >= '2026-06-11' && d <= '2026-06-12').toBe(true);
       }
+    });
+
+    it('rejects a date that cannot be parsed with 400', async () => {
+      await request(app.getHttpServer())
+        .get('/api/transactions?dateFrom=20260101')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .expect(400);
     });
 
     it('includes a transaction later in the day when dateTo is that date', async () => {
@@ -1344,6 +1354,407 @@ describe('Transactions (e2e)', () => {
           reimbursement: { status: 'owed' },
         }).expect(200);
         expect(res.body.reimbursement).toEqual({ status: 'owed' });
+      });
+    });
+  });
+
+  describe('CSV export (VEG-702)', () => {
+    // No other block writes rows in 2031 or 2032, so a query for this year
+    // matches only the fixtures below.
+    const YEAR = 'dateFrom=2031-01-01&dateTo=2031-12-31';
+    const HEADER =
+      'Date,Payee,Category,Amount,Label,Reimbursement Status,Reimbursed Date,Notes,Account';
+    let account: string;
+    let label: string;
+    let otherLabel: string;
+    // Expected lines, filled in once the seeded category names are known.
+    let lines: Record<
+      | 'comma'
+      | 'quotes'
+      | 'formula'
+      | 'owed'
+      | 'reimbursed'
+      | 'income'
+      | 'transfer'
+      | 'transferWithPayee',
+      string
+    >;
+
+    async function post(
+      token: string,
+      path: string,
+      body: Record<string, unknown>,
+    ): Promise<string> {
+      const res = await request(app.getHttpServer())
+        .post(path)
+        .set('Authorization', `Bearer ${token}`)
+        .send(body)
+        .expect(201);
+      return res.body._id;
+    }
+
+    function exportCsv(query: string, token = tokenA) {
+      return request(app.getHttpServer())
+        .get(`/api/transactions/export.csv?${query}`)
+        .set('Authorization', `Bearer ${token}`);
+    }
+
+    function csv(...rows: string[]): string {
+      return [HEADER, ...rows].map((line) => `${line}\r\n`).join('');
+    }
+
+    async function categoryName(id: string): Promise<string> {
+      const category = await categoryModel.findById(id).exec();
+      return category!.name;
+    }
+
+    beforeAll(async () => {
+      account = await createAccount(app, tokenA, {
+        name: 'Export Checking',
+        type: 'checking',
+      });
+      const destination = await createAccount(app, tokenA, {
+        name: 'Export Savings',
+        type: 'savings',
+      });
+      label = await post(tokenA, '/api/labels', {
+        name: 'Export Studio',
+        color: '#336699',
+      });
+      otherLabel = await post(tokenA, '/api/labels', {
+        name: 'Export Rental',
+        color: '#669933',
+      });
+
+      const expense = {
+        accountId: account,
+        type: 'expense',
+        categoryId: expenseCatA,
+      };
+      // Each row has its own date and they are created out of order, so the
+      // exact body also checks the sort.
+      const rows: Record<string, unknown>[] = [
+        {
+          accountId: account,
+          transferAccountId: destination,
+          type: 'transfer',
+          amountCents: 50000,
+          date: '2031-07-01',
+        },
+        // The payee an expense keeps when it is switched to a transfer.
+        {
+          accountId: account,
+          transferAccountId: destination,
+          type: 'transfer',
+          amountCents: 4000,
+          date: '2031-08-01',
+          payee: 'Old Expense Payee',
+        },
+        {
+          ...expense,
+          amountCents: 1234,
+          date: '2031-01-05',
+          payee: 'Smith, Jones',
+          notes: 'Lunch',
+          cleared: true,
+        },
+        {
+          ...expense,
+          amountCents: 5,
+          date: '2031-02-05',
+          payee: 'The "Best" Shop',
+        },
+        {
+          ...expense,
+          amountCents: 700,
+          date: '2031-03-05',
+          payee: '@handle',
+          labelId: otherLabel,
+        },
+        {
+          ...expense,
+          amountCents: 2500,
+          date: '2031-04-05',
+          payee: 'Print Works',
+          labelId: label,
+          reimbursement: { status: 'owed' },
+        },
+        {
+          ...expense,
+          amountCents: 123456,
+          date: '2031-05-05',
+          payee: 'Camera House',
+          labelId: label,
+          reimbursement: { status: 'reimbursed', reimbursedAt: '2031-05-20' },
+        },
+        {
+          accountId: account,
+          type: 'income',
+          categoryId: incomeCatA,
+          amountCents: 300000,
+          date: '2031-06-05T23:30:00.000Z',
+          payee: 'Client',
+          labelId: label,
+        },
+      ];
+      for (const row of rows) {
+        await post(tokenA, '/api/transactions', row);
+      }
+      // Same year in household B, so isolation is tested against a real row.
+      await post(tokenB, '/api/transactions', {
+        accountId: bAccount,
+        type: 'expense',
+        amountCents: 999,
+        date: '2031-04-10',
+        categoryId: bCategory,
+        payee: 'B Export Payee',
+      });
+
+      const spend = await categoryName(expenseCatA);
+      const earn = await categoryName(incomeCatA);
+      lines = {
+        comma: `2031-01-05,"Smith, Jones",${spend},-12.34,,,,Lunch,Export Checking`,
+        quotes: `2031-02-05,"The ""Best"" Shop",${spend},-0.05,,,,,Export Checking`,
+        formula: `2031-03-05,'@handle,${spend},-7.00,Export Rental,,,,Export Checking`,
+        owed: `2031-04-05,Print Works,${spend},-25.00,Export Studio,owed,,,Export Checking`,
+        reimbursed: `2031-05-05,Camera House,${spend},-1234.56,Export Studio,reimbursed,2031-05-20,,Export Checking`,
+        income: `2031-06-05,Client,${earn},3000.00,Export Studio,,,,Export Checking`,
+        transfer:
+          '2031-07-01,Transfer to Export Savings,,-500.00,,,,,Export Checking',
+        transferWithPayee:
+          '2031-08-01,Transfer to Export Savings,,-40.00,,,,,Export Checking',
+      };
+    });
+
+    it('exports every row of the year with the nine columns, oldest first', async () => {
+      const res = await exportCsv(YEAR).expect(200);
+      expect(res.text).toBe(
+        csv(
+          lines.comma,
+          lines.quotes,
+          lines.formula,
+          lines.owed,
+          lines.reimbursed,
+          lines.income,
+          lines.transfer,
+          lines.transferWithPayee,
+        ),
+      );
+    });
+
+    it('sends the CSV content type and an attachment filename', async () => {
+      const res = await exportCsv(YEAR).expect(200);
+      expect(res.headers['content-type']).toBe('text/csv; charset=utf-8');
+      expect(res.headers['content-disposition']).toBe(
+        'attachment; filename="transactions.csv"',
+      );
+    });
+
+    it('labelId=<id> exports only that label, with no personal rows', async () => {
+      const res = await exportCsv(`${YEAR}&labelId=${label}`).expect(200);
+      expect(res.text).toBe(csv(lines.owed, lines.reimbursed, lines.income));
+    });
+
+    it('labelId=any exports every labeled row, with no personal rows', async () => {
+      const res = await exportCsv(`${YEAR}&labelId=any`).expect(200);
+      expect(res.text).toBe(
+        csv(lines.formula, lines.owed, lines.reimbursed, lines.income),
+      );
+    });
+
+    it('labelId=none exports only personal rows', async () => {
+      const res = await exportCsv(`${YEAR}&labelId=none`).expect(200);
+      expect(res.text).toBe(
+        csv(lines.comma, lines.quotes, lines.transfer, lines.transferWithPayee),
+      );
+    });
+
+    it('limits rows to dateFrom and dateTo, both days included', async () => {
+      const res = await exportCsv(
+        'dateFrom=2031-04-05&dateTo=2031-06-05',
+      ).expect(200);
+      expect(res.text).toBe(csv(lines.owed, lines.reimbursed, lines.income));
+    });
+
+    it('cleared=false leaves out cleared rows', async () => {
+      const res = await exportCsv(
+        'dateFrom=2031-01-01&dateTo=2031-02-28&cleared=false',
+      ).expect(200);
+      expect(res.text).toBe(csv(lines.quotes));
+    });
+
+    it('returns only the header when nothing matches', async () => {
+      const res = await exportCsv(
+        'dateFrom=2032-01-01&dateTo=2032-12-31',
+      ).expect(200);
+      expect(res.text).toBe(csv());
+    });
+
+    it('keeps the two households apart', async () => {
+      const a = await exportCsv(YEAR).expect(200);
+      expect(a.text).not.toContain('B Export Payee');
+
+      const spendB = await categoryName(bCategory);
+      const b = await exportCsv(YEAR, tokenB).expect(200);
+      expect(b.text).toBe(
+        csv(`2031-04-10,B Export Payee,${spendB},-9.99,,,,,B Checking`),
+      );
+
+      // Naming household A's account does not open it to household B.
+      const probe = await exportCsv(
+        `${YEAR}&accountId=${account}`,
+        tokenB,
+      ).expect(200);
+      expect(probe.text).toBe(csv());
+    });
+
+    it('returns 401 without a token', async () => {
+      await request(app.getHttpServer())
+        .get('/api/transactions/export.csv')
+        .expect(401);
+    });
+
+    it('rejects pagination params with 400', async () => {
+      await exportCsv('page=1').expect(400);
+      await exportCsv('limit=20').expect(400);
+    });
+
+    it('rejects a date that cannot be parsed with a JSON 400', async () => {
+      const res = await exportCsv('dateTo=2026-W05').expect(400);
+      expect(res.headers['content-type']).toMatch(/^application\/json/);
+      expect(res.body.statusCode).toBe(400);
+    });
+
+    describe('failures', () => {
+      let server: Server;
+
+      interface Download {
+        status: number;
+        body: string;
+        // False when the connection dropped before the response ended.
+        complete: boolean;
+      }
+
+      // A raw client, because supertest hides how a broken response ended.
+      function download(
+        onData: (res: IncomingMessage) => void = () => undefined,
+      ): Promise<Download> {
+        return new Promise((resolve, reject) => {
+          get(
+            {
+              port: (server.address() as AddressInfo).port,
+              path: `/api/transactions/export.csv?${YEAR}`,
+              headers: { Authorization: `Bearer ${tokenA}` },
+            },
+            (res) => {
+              let body = '';
+              res.on('data', (chunk: Buffer) => {
+                body += chunk.toString();
+                onData(res);
+              });
+              // A dropped connection also emits error. close follows it.
+              res.on('error', () => undefined);
+              res.on('close', () =>
+                resolve({
+                  status: res.statusCode!,
+                  body,
+                  complete: res.complete,
+                }),
+              );
+            },
+          ).on('error', reject);
+        });
+      }
+
+      // Swap how the next export reads rows. The query and its cursor stay
+      // real. Resolves once that cursor is closed, which Mongoose announces
+      // after the driver's own close succeeds.
+      function patchNextCursor(
+        nextRow: (read: () => Promise<unknown>) => () => Promise<unknown>,
+      ): Promise<void> {
+        return new Promise((resolve) => {
+          const find = transactionModel.find.bind(transactionModel) as (
+            ...args: unknown[]
+          ) => any;
+          jest
+            .spyOn(transactionModel, 'find')
+            .mockImplementationOnce((...args: unknown[]) => {
+              const query = find(...args);
+              const open = query.cursor.bind(query);
+              query.cursor = () => {
+                const cursor = open();
+                cursor.next = nextRow(cursor.next.bind(cursor));
+                cursor.once('close', () => resolve());
+                return cursor;
+              };
+              return query;
+            });
+        });
+      }
+
+      beforeAll(async () => {
+        server = createServer(app.getHttpAdapter().getInstance());
+        await new Promise<void>((resolve) => server.listen(0, resolve));
+      });
+
+      afterEach(() => jest.restoreAllMocks());
+
+      afterAll(async () => {
+        await new Promise((resolve) => server.close(resolve));
+      });
+
+      it('a full export ends as a complete response', async () => {
+        const res = await download();
+        expect(res.status).toBe(200);
+        expect(res.complete).toBe(true);
+        expect(res.body).toContain(lines.transfer);
+      });
+
+      it('a read that fails partway breaks the download', async () => {
+        const closed = patchNextCursor((read) => {
+          let reads = 0;
+          return async () => {
+            reads += 1;
+            if (reads === 1) return read();
+            // Lets the first chunks reach the client.
+            await new Promise((resolve) => setTimeout(resolve, 50));
+            throw new Error('cursor lost');
+          };
+        });
+
+        const res = await download();
+
+        expect(res.body).toBe(csv(lines.comma));
+        expect(res.complete).toBe(false);
+        await closed;
+      });
+
+      it('a failed name lookup returns a generic JSON 500', async () => {
+        jest
+          .spyOn(app.get(LabelsService), 'list')
+          .mockRejectedValueOnce(new Error('db secret'));
+
+        const res = await exportCsv(YEAR).expect(500);
+
+        expect(res.headers['content-type']).toMatch(/^application\/json/);
+        expect(res.headers['content-disposition']).toBeUndefined();
+        expect(res.body).toEqual({
+          statusCode: 500,
+          message: 'Internal server error',
+        });
+      });
+
+      it('closes the cursor when the client disconnects', async () => {
+        // Repeats the first row forever, so only the disconnect can end it.
+        const closed = patchNextCursor((read) => {
+          let first: Promise<unknown> | undefined;
+          return () => (first ??= read());
+        });
+
+        const res = await download((response) => response.destroy());
+        expect(res.complete).toBe(false);
+
+        await closed;
       });
     });
   });

@@ -8,6 +8,7 @@ import {
 import { getModelToken } from '@nestjs/mongoose';
 import { Types } from 'mongoose';
 import { TransactionsService } from './transactions.service';
+import { CSV_EXPORT_HEADER } from './csv-export.util';
 import {
   ReimbursementStatus,
   Transaction,
@@ -37,6 +38,23 @@ function createChainable(resolvedValue: any = null) {
   chain.select = jest.fn().mockReturnValue(chain);
   chain.lean = jest.fn().mockReturnValue(chain);
   chain.exec = jest.fn().mockResolvedValue(resolvedValue);
+  // Like a Mongoose cursor, this is its own async iterator and has no return
+  // method, so leaving a for await loop early does not close it.
+  chain.closeCursor = jest.fn().mockResolvedValue(undefined);
+  chain.cursor = jest.fn().mockImplementation(() => {
+    const rows = [...(resolvedValue ?? [])];
+    const cursor = {
+      next: () =>
+        Promise.resolve(
+          rows.length > 0
+            ? { value: rows.shift(), done: false }
+            : { value: undefined, done: true },
+        ),
+      close: chain.closeCursor,
+      [Symbol.asyncIterator]: () => cursor,
+    };
+    return cursor;
+  });
   return chain;
 }
 
@@ -65,12 +83,18 @@ describe('TransactionsService', () => {
   let service: TransactionsService;
   let mockModel: any;
   let txnSave: jest.Mock;
-  let accountsService: { findOne: jest.Mock; applyBalanceDelta: jest.Mock };
+  let accountsService: {
+    findOne: jest.Mock;
+    findAll: jest.Mock;
+    applyBalanceDelta: jest.Mock;
+  };
   let categoriesService: {
     findInHousehold: jest.Mock;
+    listCategories: jest.Mock;
     resolveImportCategories: jest.Mock;
   };
   let labelsService: {
+    list: jest.Mock;
     assertAssignable: jest.Mock;
     assertAssignableIfChanged: jest.Mock;
   };
@@ -104,9 +128,11 @@ describe('TransactionsService', () => {
 
     accountsService = {
       findOne: jest.fn().mockResolvedValue({ _id: new Types.ObjectId(ACC_A) }),
+      findAll: jest.fn().mockResolvedValue([]),
       applyBalanceDelta: jest.fn().mockResolvedValue(undefined),
     };
     categoriesService = {
+      listCategories: jest.fn().mockResolvedValue([]),
       findInHousehold: jest
         .fn()
         .mockResolvedValue({ _id: new Types.ObjectId(CAT_ID) }),
@@ -117,6 +143,7 @@ describe('TransactionsService', () => {
     };
 
     labelsService = {
+      list: jest.fn().mockResolvedValue([]),
       assertAssignable: jest.fn().mockResolvedValue(undefined),
       // The real change check over the mocked lookup, so these cases still
       // pin down when a label gets validated.
@@ -626,6 +653,166 @@ describe('TransactionsService', () => {
       expect(res.meta.hasNextPage).toBe(false);
       expect(chain.skip).not.toHaveBeenCalled();
       expect(chain.limit).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('exportCsv', () => {
+    async function collect(
+      query: Parameters<TransactionsService['exportCsv']>[1] = {},
+    ): Promise<string[]> {
+      const chunks: string[] = [];
+      for await (const chunk of await service.exportCsv(HOUSEHOLD_ID, query)) {
+        chunks.push(chunk);
+      }
+      return chunks;
+    }
+
+    it('yields only the header when no rows match', async () => {
+      expect(await collect()).toEqual([`${CSV_EXPORT_HEADER}\r\n`]);
+    });
+
+    it('scopes the filter to the household when no other filter is sent', async () => {
+      await collect();
+
+      expect(mockModel.find).toHaveBeenCalledTimes(1);
+      expect(mockModel.find.mock.calls[0][0]).toEqual({
+        householdId: new Types.ObjectId(HOUSEHOLD_ID),
+      });
+    });
+
+    it.each([['none'], ['any'], [LABEL_ID]])(
+      'builds the same filter as findAll with every filter set and labelId %s',
+      async (labelId) => {
+        const query = {
+          accountId: ACC_A,
+          categoryId: CAT_ID,
+          recurringId: TXN_ID,
+          labelId,
+          type: TransactionType.EXPENSE,
+          cleared: false,
+          dateFrom: '2026-01-01',
+          dateTo: '2026-12-31',
+        };
+        await service.findAll(HOUSEHOLD_ID, query);
+        await collect(query);
+
+        const [listFilter, exportFilter] = mockModel.find.mock.calls.map(
+          (call: unknown[]) => call[0],
+        );
+        expect(exportFilter).toEqual(listFilter);
+        expect(Object.keys(exportFilter).sort()).toEqual([
+          'accountId',
+          'categoryId',
+          'cleared',
+          'date',
+          'householdId',
+          'labelId',
+          'recurringId',
+          'type',
+        ]);
+        expect(exportFilter.householdId.toString()).toBe(HOUSEHOLD_ID);
+      },
+    );
+
+    it('reads lean rows oldest first through a cursor, with no paging', async () => {
+      const chain = createChainable([]);
+      mockModel.find.mockReturnValue(chain);
+
+      await collect();
+
+      expect(chain.sort).toHaveBeenCalledWith({ date: 1, _id: 1 });
+      expect(chain.lean).toHaveBeenCalledTimes(1);
+      expect(chain.cursor).toHaveBeenCalledTimes(1);
+      expect(chain.skip).not.toHaveBeenCalled();
+      expect(chain.limit).not.toHaveBeenCalled();
+      expect(mockModel.countDocuments).not.toHaveBeenCalled();
+    });
+
+    it('names archived categories, labels and accounts, loading each list once', async () => {
+      categoriesService.listCategories.mockResolvedValue([
+        { _id: new Types.ObjectId(CAT_ID), name: 'Old category' },
+      ]);
+      labelsService.list.mockResolvedValue([
+        { _id: new Types.ObjectId(LABEL_ID), name: 'Old label' },
+      ]);
+      accountsService.findAll.mockResolvedValue([
+        { _id: new Types.ObjectId(ACC_A), name: 'Old account' },
+      ]);
+      const row = txnDoc({
+        labelId: new Types.ObjectId(LABEL_ID),
+        payee: 'Store',
+      });
+      mockModel.find.mockReturnValue(createChainable([row, row]));
+
+      const line =
+        '2026-06-01,Store,Old category,-42.00,Old label,,,,Old account\r\n';
+      expect(await collect()).toEqual([`${CSV_EXPORT_HEADER}\r\n`, line, line]);
+      // The true asks each service to include archived entries.
+      for (const load of [
+        categoriesService.listCategories,
+        labelsService.list,
+        accountsService.findAll,
+      ]) {
+        expect(load).toHaveBeenCalledTimes(1);
+        expect(load).toHaveBeenCalledWith(HOUSEHOLD_ID, true);
+      }
+    });
+
+    it('rejects before returning any chunks when a name lookup fails', async () => {
+      labelsService.list.mockRejectedValue(new Error('db down'));
+
+      await expect(service.exportCsv(HOUSEHOLD_ID, {})).rejects.toThrow(
+        'db down',
+      );
+      expect(mockModel.find).not.toHaveBeenCalled();
+    });
+
+    describe('closing the cursor', () => {
+      it('closes it after the last row', async () => {
+        const chain = createChainable([txnDoc()]);
+        mockModel.find.mockReturnValue(chain);
+
+        await collect();
+
+        expect(chain.closeCursor).toHaveBeenCalledTimes(1);
+      });
+
+      it('closes it when the reader stops early', async () => {
+        const chain = createChainable([txnDoc(), txnDoc()]);
+        mockModel.find.mockReturnValue(chain);
+
+        const chunks = await service.exportCsv(HOUSEHOLD_ID, {});
+        await chunks.next(); // the header
+        await chunks.next(); // the first row
+        expect(chain.closeCursor).not.toHaveBeenCalled();
+        await chunks.return(undefined);
+
+        expect(chain.closeCursor).toHaveBeenCalledTimes(1);
+      });
+
+      it('closes it when a read fails, and reports the read error', async () => {
+        const chain = createChainable([]);
+        chain.closeCursor.mockRejectedValue(new Error('close failed'));
+        chain.cursor.mockReturnValue({
+          [Symbol.asyncIterator]: () => ({
+            next: () => Promise.reject(new Error('cursor lost')),
+          }),
+          close: chain.closeCursor,
+        });
+        mockModel.find.mockReturnValue(chain);
+        const warn = jest
+          .spyOn(Logger.prototype, 'warn')
+          .mockImplementation(() => undefined);
+
+        await expect(collect()).rejects.toThrow('cursor lost');
+
+        expect(chain.closeCursor).toHaveBeenCalledTimes(1);
+        expect(warn).toHaveBeenCalledWith(
+          expect.objectContaining({ householdId: HOUSEHOLD_ID }),
+          expect.any(String),
+        );
+        warn.mockRestore();
+      });
     });
   });
 

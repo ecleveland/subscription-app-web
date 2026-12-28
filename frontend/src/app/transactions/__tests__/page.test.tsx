@@ -20,6 +20,7 @@ vi.mock('@/lib/transactions', () => ({
   listTransactions: vi.fn(),
   deleteTransaction: vi.fn(),
 }));
+vi.mock('@/lib/csv', () => ({ downloadTransactionsCsv: vi.fn() }));
 vi.mock('@/lib/categories', () => ({ listCategories: vi.fn() }));
 vi.mock('@/lib/labels', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/labels')>()),
@@ -59,6 +60,7 @@ vi.mock('@/components/CsvImportWizard', () => ({
 }));
 
 import { listTransactions, deleteTransaction } from '@/lib/transactions';
+import { downloadTransactionsCsv } from '@/lib/csv';
 import { listCategories } from '@/lib/categories';
 import { listLabels } from '@/lib/labels';
 import { showSuccessToast, showErrorToast } from '@/lib/toast';
@@ -122,6 +124,7 @@ describe('TransactionsPage', () => {
     };
     vi.mocked(listCategories).mockResolvedValue(categories);
     vi.mocked(listLabels).mockResolvedValue(labels);
+    vi.mocked(downloadTransactionsCsv).mockReset().mockResolvedValue(undefined);
   });
   afterEach(() => vi.clearAllMocks());
 
@@ -544,6 +547,143 @@ describe('TransactionsPage', () => {
       await screen.findByText('-$42.00');
       expect(screen.queryByText(/^Showing /)).not.toBeInTheDocument();
       expect(vi.mocked(listTransactions).mock.calls[0][0]?.dateFrom).toBeUndefined();
+    });
+  });
+
+  describe('Export CSV', () => {
+    const exportButton = () => screen.getByRole('button', { name: 'Export CSV' });
+
+    // The exact match also fails on a page, a limit or an empty filter.
+    it('exports with no filters when none are set', async () => {
+      mockList([txn]);
+      const user = userEvent.setup();
+      render(<TransactionsPage />);
+      await screen.findByText('-$42.00');
+
+      await user.click(exportButton());
+
+      expect(vi.mocked(downloadTransactionsCsv).mock.calls).toStrictEqual([
+        [{}, 'transactions.csv'],
+      ]);
+    });
+
+    it('sends the filters picked in the selects', async () => {
+      mockList([txn]);
+      const user = userEvent.setup();
+      render(<TransactionsPage />);
+      await screen.findByText('-$42.00');
+      const labelFilter = screen.getByLabelText('Filter by label');
+      await within(labelFilter).findByRole('option', { name: 'Etsy shop' });
+
+      await user.selectOptions(screen.getByLabelText('Filter by account'), 'a1');
+      await user.selectOptions(screen.getByLabelText('Filter by category'), 'c1');
+      await user.selectOptions(screen.getByLabelText('Filter by type'), 'expense');
+      await user.selectOptions(labelFilter, 'l1');
+      await user.click(exportButton());
+
+      expect(vi.mocked(downloadTransactionsCsv).mock.calls).toStrictEqual([
+        [
+          { accountId: 'a1', categoryId: 'c1', type: 'expense', labelId: 'l1' },
+          'transactions.csv',
+        ],
+      ]);
+    });
+
+    // One filter at a time, because changing a second one would hide a filter
+    // that does not update the list and the export by itself.
+    it('lists and exports by account when only the account is picked', async () => {
+      mockList([txn]);
+      const user = userEvent.setup();
+      render(<TransactionsPage />);
+      await screen.findByText('-$42.00');
+
+      await user.selectOptions(screen.getByLabelText('Filter by account'), 'a1');
+      await user.click(exportButton());
+
+      expect(vi.mocked(downloadTransactionsCsv).mock.calls).toStrictEqual([
+        [{ accountId: 'a1' }, 'transactions.csv'],
+      ]);
+      expect(vi.mocked(listTransactions).mock.calls.at(-1)?.[0]).toMatchObject({
+        accountId: 'a1',
+      });
+    });
+
+    it('lists and exports by category when only the category is picked', async () => {
+      mockList([txn]);
+      const user = userEvent.setup();
+      render(<TransactionsPage />);
+      await screen.findByText('-$42.00');
+      const categoryFilter = screen.getByLabelText('Filter by category');
+      await within(categoryFilter).findByRole('option', { name: 'Groceries' });
+
+      await user.selectOptions(categoryFilter, 'c1');
+      await user.click(exportButton());
+
+      expect(vi.mocked(downloadTransactionsCsv).mock.calls).toStrictEqual([
+        [{ categoryId: 'c1' }, 'transactions.csv'],
+      ]);
+      expect(vi.mocked(listTransactions).mock.calls.at(-1)?.[0]).toMatchObject({
+        categoryId: 'c1',
+      });
+    });
+
+    it('sends the filters seeded from the URL', async () => {
+      searchParamsState = new URLSearchParams(
+        'labelId=any&recurringId=r1&dateFrom=2026-10-01&dateTo=2026-10-31',
+      );
+      mockList([txn]);
+      const user = userEvent.setup();
+      render(<TransactionsPage />);
+      await screen.findByText('-$42.00');
+
+      await user.click(exportButton());
+
+      expect(vi.mocked(downloadTransactionsCsv).mock.calls).toStrictEqual([
+        [
+          {
+            labelId: 'any',
+            recurringId: 'r1',
+            dateFrom: '2026-10-01',
+            dateTo: '2026-10-31',
+          },
+          'transactions.csv',
+        ],
+      ]);
+    });
+
+    it('disables the button while the export runs', async () => {
+      let finish!: () => void;
+      vi.mocked(downloadTransactionsCsv).mockReturnValue(
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      mockList([txn]);
+      const user = userEvent.setup();
+      render(<TransactionsPage />);
+      await screen.findByText('-$42.00');
+
+      await user.click(exportButton());
+      expect(screen.getByRole('button', { name: 'Exporting…' })).toBeDisabled();
+
+      finish();
+      expect(await screen.findByRole('button', { name: 'Export CSV' })).toBeEnabled();
+    });
+
+    it.each([
+      [new Error('Export is down'), 'Export is down'],
+      ['not an error', 'Export failed'],
+    ])('shows an error toast when the export rejects with %s', async (reason, message) => {
+      vi.mocked(downloadTransactionsCsv).mockRejectedValue(reason);
+      mockList([txn]);
+      const user = userEvent.setup();
+      render(<TransactionsPage />);
+      await screen.findByText('-$42.00');
+
+      await user.click(exportButton());
+
+      await waitFor(() => expect(showErrorToast).toHaveBeenCalledWith(message));
+      expect(exportButton()).toBeEnabled();
     });
   });
 

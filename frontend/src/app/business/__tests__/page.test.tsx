@@ -12,6 +12,11 @@ vi.mock('@/lib/transactions', () => ({
   setReimbursement: vi.fn(),
   listTransactions: vi.fn(),
 }));
+// The filename helper stays real, so the tests check the name the user gets.
+vi.mock('@/lib/csv', async (importActual) => ({
+  ...(await importActual<typeof import('@/lib/csv')>()),
+  downloadTransactionsCsv: vi.fn(),
+}));
 vi.mock('@/lib/categories', () => ({ listCategories: vi.fn() }));
 let labelsState: { labels: unknown[]; loading: boolean; error: string | null };
 vi.mock('@/lib/labels-context', () => ({ useLabels: () => labelsState }));
@@ -34,6 +39,7 @@ import {
   type BusinessReimbursementRow,
 } from '@/lib/reports';
 import { setReimbursement, listTransactions } from '@/lib/transactions';
+import { downloadTransactionsCsv } from '@/lib/csv';
 import { listCategories } from '@/lib/categories';
 import { showErrorToast, showSuccessToast } from '@/lib/toast';
 import { shiftMonth } from '@/lib/budget';
@@ -161,6 +167,7 @@ beforeEach(() => {
     data: [],
     meta: { total: 0, page: 1, limit: 20, totalPages: 0, hasNextPage: false },
   });
+  vi.mocked(downloadTransactionsCsv).mockReset().mockResolvedValue(undefined);
   vi.mocked(listCategories).mockReset().mockResolvedValue(categories);
   vi.mocked(showErrorToast).mockReset();
   vi.mocked(showSuccessToast).mockReset();
@@ -571,6 +578,160 @@ describe('BusinessPage', () => {
       );
       await within(section('Reimbursements')).findByText('Kiln parts');
       expect(screen.getByRole('button', { name: 'Mark 1 reimbursed' })).toBeInTheDocument();
+    });
+  });
+
+  describe('Export year', () => {
+    const thisYear = new Date().getUTCFullYear();
+    const exportButton = () => screen.getByRole('button', { name: 'Export year' });
+
+    it('offers the current year and the six before it, newest first', async () => {
+      await renderLoaded();
+      const select = screen.getByLabelText('Year');
+
+      expect(within(select).getAllByRole('option').map((o) => o.textContent)).toEqual(
+        [0, 1, 2, 3, 4, 5, 6].map((n) => String(thisYear - n)),
+      );
+      expect(select).toHaveValue(String(thisYear));
+    });
+
+    it('exports every label for the current year by default', async () => {
+      const user = userEvent.setup();
+      await renderLoaded();
+
+      await user.click(exportButton());
+
+      expect(downloadTransactionsCsv).toHaveBeenCalledTimes(1);
+      expect(downloadTransactionsCsv).toHaveBeenCalledWith(
+        { labelId: 'any', dateFrom: `${thisYear}-01-01`, dateTo: `${thisYear}-12-31` },
+        `business-all-${thisYear}.csv`,
+      );
+    });
+
+    it('exports the picked label under its name', async () => {
+      const user = userEvent.setup();
+      await renderLoaded();
+
+      await user.selectOptions(screen.getByLabelText('Business label'), 'l1');
+      await user.click(exportButton());
+
+      expect(downloadTransactionsCsv).toHaveBeenCalledWith(
+        { labelId: 'l1', dateFrom: `${thisYear}-01-01`, dateTo: `${thisYear}-12-31` },
+        `business-etsy-shop-${thisYear}.csv`,
+      );
+    });
+
+    it('leaves the archived marker out of the filename', async () => {
+      const user = userEvent.setup();
+      await renderLoaded();
+
+      await user.selectOptions(screen.getByLabelText('Business label'), 'l2');
+      await user.click(exportButton());
+
+      expect(downloadTransactionsCsv).toHaveBeenCalledWith(
+        expect.objectContaining({ labelId: 'l2' }),
+        `business-old-gig-${thisYear}.csv`,
+      );
+    });
+
+    it('exports the picked year', async () => {
+      const user = userEvent.setup();
+      await renderLoaded();
+      const year = thisYear - 2;
+
+      await user.selectOptions(screen.getByLabelText('Year'), String(year));
+      await user.click(exportButton());
+
+      expect(downloadTransactionsCsv).toHaveBeenCalledWith(
+        { labelId: 'any', dateFrom: `${year}-01-01`, dateTo: `${year}-12-31` },
+        `business-all-${year}.csv`,
+      );
+    });
+
+    it('disables the button while the export runs', async () => {
+      let finish!: () => void;
+      vi.mocked(downloadTransactionsCsv).mockReturnValue(
+        new Promise<void>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      const user = userEvent.setup();
+      await renderLoaded();
+
+      await user.click(exportButton());
+      expect(screen.getByRole('button', { name: 'Exporting…' })).toBeDisabled();
+
+      finish();
+      expect(await screen.findByRole('button', { name: 'Export year' })).toBeEnabled();
+      expect(showErrorToast).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      [new Error('Export is down'), 'Export is down'],
+      ['not an error', 'Export failed'],
+    ])('shows an error toast when the export rejects with %s', async (reason, message) => {
+      vi.mocked(downloadTransactionsCsv).mockRejectedValue(reason);
+      const user = userEvent.setup();
+      await renderLoaded();
+
+      await user.click(exportButton());
+
+      await waitFor(() => expect(showErrorToast).toHaveBeenCalledWith(message));
+      expect(exportButton()).toBeEnabled();
+    });
+
+    it('does not name the file "all" when the picked label is gone', async () => {
+      const user = userEvent.setup();
+      const { rerender } = render(<BusinessPage />);
+      await within(section('Reimbursements')).findByText('Kiln parts');
+      await user.selectOptions(screen.getByLabelText('Business label'), 'l1');
+
+      // A refetch comes back without the picked label.
+      labelsState = { labels: [labels[1]], loading: false, error: null };
+      rerender(<BusinessPage />);
+      await user.click(exportButton());
+
+      expect(downloadTransactionsCsv).toHaveBeenCalledWith(
+        expect.objectContaining({ labelId: 'l1' }),
+        `business-label-${thisYear}.csv`,
+      );
+    });
+
+    describe('just after the UTC new year, in a timezone behind UTC', () => {
+      beforeEach(() => {
+        vi.stubEnv('TZ', 'America/Los_Angeles');
+        // Only Date is faked, so userEvent and waitFor keep real timers.
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2027-01-01T03:00:00Z'));
+      });
+
+      afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+      });
+
+      it('defaults to the UTC year', async () => {
+        // The local year is still the old one, so a local year would fail here.
+        expect(new Date().getFullYear()).toBe(2026);
+        const user = userEvent.setup();
+        await renderLoaded();
+
+        expect(screen.getByLabelText('Year')).toHaveValue('2027');
+        await user.click(exportButton());
+
+        expect(downloadTransactionsCsv).toHaveBeenCalledWith(
+          { labelId: 'any', dateFrom: '2027-01-01', dateTo: '2027-12-31' },
+          'business-all-2027.csv',
+        );
+      });
+    });
+
+    it('hides the controls when the household has no labels', () => {
+      labelsState = { labels: [], loading: false, error: null };
+      render(<BusinessPage />);
+
+      expect(screen.queryByLabelText('Year')).not.toBeInTheDocument();
+      expect(screen.queryByRole('button', { name: 'Export year' })).not.toBeInTheDocument();
     });
   });
 

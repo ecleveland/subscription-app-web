@@ -18,6 +18,7 @@ import {
 } from '@/lib/reports';
 import { listCategories } from '@/lib/categories';
 import { setReimbursement } from '@/lib/transactions';
+import { businessExportFilename, downloadTransactionsCsv } from '@/lib/csv';
 import { daysUntil, formatCents, formatDate } from '@/lib/utils';
 import { showErrorToast, showSuccessToast } from '@/lib/toast';
 import CashFlowChart from '@/components/CashFlowChart';
@@ -33,6 +34,9 @@ import {
   linkButtonClass,
 } from '@/components/ReportSection';
 import type { Label } from '@/lib/types';
+
+// How many years before the current one the export offers.
+const EXPORT_YEARS_BACK = 6;
 
 function expenses(n: number): string {
   return n === 1 ? '1 expense' : `${n} expenses`;
@@ -117,6 +121,10 @@ export default function BusinessPage() {
   // Bumped after a write so the report refetches.
   const [reloadKey, setReloadKey] = useState(0);
   const [range] = useState(defaultRange);
+  // UTC, like the report range and the dates the API filters on.
+  const [currentYear] = useState(() => new Date().getUTCFullYear());
+  const [exportYear, setExportYear] = useState(currentYear);
+  const [exporting, setExporting] = useState(false);
   const [categoryNames, setCategoryNames] = useState<Map<string, string>>(
     () => new Map(),
   );
@@ -236,6 +244,28 @@ export default function BusinessPage() {
     }
   }
 
+  async function handleExportYear() {
+    // A refetch can drop the picked label. Undefined would then name the file
+    // as if it held every label.
+    const labelName =
+      labelId === '' ? undefined : (labelById.get(labelId)?.name ?? 'label');
+    setExporting(true);
+    try {
+      await downloadTransactionsCsv(
+        {
+          labelId: labelId || LABEL_FILTER_ANY,
+          dateFrom: `${exportYear}-01-01`,
+          dateTo: `${exportYear}-12-31`,
+        },
+        businessExportFilename(labelName, exportYear),
+      );
+    } catch (err) {
+      showErrorToast(err instanceof Error ? err.message : 'Export failed');
+    } finally {
+      setExporting(false);
+    }
+  }
+
   // A failed load says nothing about whether labels exist, so only a
   // successful load that came back empty gets the empty state.
   const noLabels = !labelsLoading && !hasLabels && labelsError === null;
@@ -245,19 +275,41 @@ export default function BusinessPage() {
       <div className="mb-6 flex flex-wrap items-end justify-between gap-4">
         <h1 className="page-title">Business</h1>
         {hasLabels && (
-          <select
-            aria-label="Business label"
-            value={labelId}
-            onChange={(e) => changeLabel(e.target.value)}
-            className="input w-auto"
-          >
-            <option value="">All business</option>
-            {labels.map((l) => (
-              <option key={l._id} value={l._id}>
-                {l.isArchived ? `${l.name} (archived)` : l.name}
-              </option>
-            ))}
-          </select>
+          <div className="flex flex-wrap items-center gap-3">
+            <select
+              aria-label="Business label"
+              value={labelId}
+              onChange={(e) => changeLabel(e.target.value)}
+              className="input w-auto"
+            >
+              <option value="">All business</option>
+              {labels.map((l) => (
+                <option key={l._id} value={l._id}>
+                  {l.isArchived ? `${l.name} (archived)` : l.name}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Year"
+              value={exportYear}
+              onChange={(e) => setExportYear(Number(e.target.value))}
+              className="input w-auto"
+            >
+              {Array.from({ length: EXPORT_YEARS_BACK + 1 }, (_, i) => (
+                <option key={i} value={currentYear - i}>
+                  {currentYear - i}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              onClick={handleExportYear}
+              disabled={exporting}
+              className="btn-secondary"
+            >
+              {exporting ? 'Exporting…' : 'Export year'}
+            </button>
+          </div>
         )}
       </div>
 

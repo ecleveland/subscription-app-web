@@ -11,6 +11,7 @@ import {
 } from 'class-validator';
 import { ApiPropertyOptional } from '@nestjs/swagger';
 import { TransactionType } from '../schemas/transaction.schema';
+import { IsParseableDate } from '../../common/validation/is-parseable-date';
 import { TransformBooleanParam } from '../../common/validation/transform-raw-value';
 import {
   LABEL_FILTER_MESSAGE,
@@ -53,6 +54,7 @@ export class QueryTransactionDto {
   })
   @IsOptional()
   @IsDateString()
+  @IsParseableDate()
   dateFrom?: string;
 
   @ApiPropertyOptional({
@@ -61,6 +63,7 @@ export class QueryTransactionDto {
   })
   @IsOptional()
   @IsDateString()
+  @IsParseableDate()
   dateTo?: string;
 
   @ApiPropertyOptional({ description: 'Filter by cleared status' })

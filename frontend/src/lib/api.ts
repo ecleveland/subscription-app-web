@@ -47,10 +47,13 @@ async function refreshAccessToken(): Promise<string> {
   return data.access_token;
 }
 
-export async function apiFetch<T = unknown>(
+/** Send an authenticated request and return the ok Response with its body
+ *  unread, so callers can take it as JSON or as a file. Refreshes an expired
+ *  access token once and throws the API's message on any other error. */
+export async function apiRequest(
   path: string,
   options: RequestInit = {},
-): Promise<T> {
+): Promise<Response> {
   const token =
     typeof window !== 'undefined' ? localStorage.getItem('token') : null;
 
@@ -101,17 +104,22 @@ export async function apiFetch<T = unknown>(
       throw new Error(body.message || `API error: ${retryRes.status}`);
     }
 
-    if (retryRes.status === 204) {
-      return undefined as T;
-    }
-
-    return retryRes.json();
+    return retryRes;
   }
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.message || `API error: ${res.status}`);
   }
+
+  return res;
+}
+
+export async function apiFetch<T = unknown>(
+  path: string,
+  options: RequestInit = {},
+): Promise<T> {
+  const res = await apiRequest(path, options);
 
   if (res.status === 204) {
     return undefined as T;
