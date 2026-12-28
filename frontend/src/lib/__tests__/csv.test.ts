@@ -217,6 +217,19 @@ describe('CSV downloads', () => {
       expect(mockAnchor.click).not.toHaveBeenCalled();
     });
 
+    it('rejects and saves nothing when the download breaks partway', async () => {
+      fetchMock.mockResolvedValue({
+        ok: true,
+        status: 200,
+        blob: () => Promise.reject(new TypeError('network error')),
+      });
+
+      await expect(downloadTransactionsCsv({ labelId: 'any' })).rejects.toThrow(
+        'network error',
+      );
+      expect(mockAnchor.click).not.toHaveBeenCalled();
+    });
+
     it('refreshes an expired token and downloads with the new one', async () => {
       mockExpiredTokenThenCsv();
 

@@ -358,6 +358,13 @@ describe('Transactions (e2e)', () => {
       }
     });
 
+    it('rejects a date that cannot be parsed with 400', async () => {
+      await request(app.getHttpServer())
+        .get('/api/transactions?dateFrom=20260101')
+        .set('Authorization', `Bearer ${tokenA}`)
+        .expect(400);
+    });
+
     it('includes a transaction later in the day when dateTo is that date', async () => {
       // A dedicated account keeps the query exact and off other balances.
       const accountId = await createAccount(app, tokenA, {
@@ -1368,7 +1375,8 @@ describe('Transactions (e2e)', () => {
       | 'owed'
       | 'reimbursed'
       | 'income'
-      | 'transfer',
+      | 'transfer'
+      | 'transferWithPayee',
       string
     >;
 
@@ -1432,6 +1440,15 @@ describe('Transactions (e2e)', () => {
           type: 'transfer',
           amountCents: 50000,
           date: '2031-07-01',
+        },
+        // The payee an expense keeps when it is switched to a transfer.
+        {
+          accountId: account,
+          transferAccountId: destination,
+          type: 'transfer',
+          amountCents: 4000,
+          date: '2031-08-01',
+          payee: 'Old Expense Payee',
         },
         {
           ...expense,
@@ -1504,6 +1521,8 @@ describe('Transactions (e2e)', () => {
         income: `2031-06-05,Client,${earn},3000.00,Export Studio,,,,Export Checking`,
         transfer:
           '2031-07-01,Transfer to Export Savings,,-500.00,,,,,Export Checking',
+        transferWithPayee:
+          '2031-08-01,Transfer to Export Savings,,-40.00,,,,,Export Checking',
       };
     });
 
@@ -1518,6 +1537,7 @@ describe('Transactions (e2e)', () => {
           lines.reimbursed,
           lines.income,
           lines.transfer,
+          lines.transferWithPayee,
         ),
       );
     });
@@ -1544,7 +1564,9 @@ describe('Transactions (e2e)', () => {
 
     it('labelId=none exports only personal rows', async () => {
       const res = await exportCsv(`${YEAR}&labelId=none`).expect(200);
-      expect(res.text).toBe(csv(lines.comma, lines.quotes, lines.transfer));
+      expect(res.text).toBe(
+        csv(lines.comma, lines.quotes, lines.transfer, lines.transferWithPayee),
+      );
     });
 
     it('limits rows to dateFrom and dateTo, both days included', async () => {
@@ -1595,6 +1617,12 @@ describe('Transactions (e2e)', () => {
     it('rejects pagination params with 400', async () => {
       await exportCsv('page=1').expect(400);
       await exportCsv('limit=20').expect(400);
+    });
+
+    it('rejects a date that cannot be parsed with a JSON 400', async () => {
+      const res = await exportCsv('dateTo=2026-W05').expect(400);
+      expect(res.headers['content-type']).toMatch(/^application\/json/);
+      expect(res.body.statusCode).toBe(400);
     });
 
     describe('failures', () => {

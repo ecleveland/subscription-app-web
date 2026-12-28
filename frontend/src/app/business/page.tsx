@@ -245,6 +245,10 @@ export default function BusinessPage() {
   }
 
   async function handleExportYear() {
+    // A refetch can drop the picked label. Undefined would then name the file
+    // as if it held every label.
+    const labelName =
+      labelId === '' ? undefined : (labelById.get(labelId)?.name ?? 'label');
     setExporting(true);
     try {
       await downloadTransactionsCsv(
@@ -253,7 +257,7 @@ export default function BusinessPage() {
           dateFrom: `${exportYear}-01-01`,
           dateTo: `${exportYear}-12-31`,
         },
-        businessExportFilename(labelById.get(labelId)?.name, exportYear),
+        businessExportFilename(labelName, exportYear),
       );
     } catch (err) {
       showErrorToast(err instanceof Error ? err.message : 'Export failed');

@@ -162,38 +162,36 @@ describe('toCsvRow', () => {
       transferAccountId: SAVINGS,
     };
 
-    // An edit can store an empty payee, so it falls back like a missing one.
+    // A row switched from an expense to a transfer can keep its old payee.
     it.each([
       ['no payee', undefined],
       ['an empty payee', ''],
+      ['a stored payee', 'Paper Shop'],
     ])('names the destination account when there is %s', (_name, payee) => {
       expect(toCsvRow(txn({ ...transfer, payee }), names)).toBe(
         '2026-03-04,"Transfer to Savings, joint",,-12.34,,,,,Checking',
       );
     });
 
-    it('keeps its own payee when it has one', () => {
-      expect(toCsvRow(txn({ ...transfer, payee: 'Rainy day' }), names)).toBe(
-        '2026-03-04,Rainy day,,-12.34,,,,,Checking',
-      );
-    });
-
-    it('leaves the payee blank when the destination account is unknown', () => {
-      expect(
-        toCsvRow(
-          txn({ ...transfer, payee: undefined, transferAccountId: UNKNOWN }),
-          names,
-        ),
-      ).toBe('2026-03-04,,,-12.34,,,,,Checking');
-    });
+    it.each([
+      ['no payee', undefined],
+      ['a stored payee', 'Paper Shop'],
+    ])(
+      'writes Transfer when the destination is unknown and there is %s',
+      (_name, payee) => {
+        expect(
+          toCsvRow(
+            txn({ ...transfer, payee, transferAccountId: UNKNOWN }),
+            names,
+          ),
+        ).toBe('2026-03-04,Transfer,,-12.34,,,,,Checking');
+      },
+    );
 
     it('leaves the category blank even if the row stores one', () => {
-      expect(
-        toCsvRow(
-          txn({ ...transfer, payee: 'Rainy day', categoryId: CATEGORY }),
-          names,
-        ),
-      ).toBe('2026-03-04,Rainy day,,-12.34,,,,,Checking');
+      expect(toCsvRow(txn({ ...transfer, categoryId: CATEGORY }), names)).toBe(
+        '2026-03-04,"Transfer to Savings, joint",,-12.34,,,,,Checking',
+      );
     });
   });
 

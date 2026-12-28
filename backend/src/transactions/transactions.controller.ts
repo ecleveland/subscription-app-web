@@ -104,7 +104,8 @@ export class TransactionsController {
       'Notes and Account. Use labelId=any for every labeled row and ' +
       'labelId=none for personal rows. A label id matches that label only, ' +
       'not the labels under it. Amounts are negative for expenses and ' +
-      'transfers and positive for income. A text cell that starts with =, +, ' +
+      'transfers and positive for income. The Payee cell of a transfer names ' +
+      'the destination account. A text cell that starts with =, +, ' +
       '- or @ gets an apostrophe in front, so a spreadsheet does not run it ' +
       'as a formula.',
   })

@@ -68,16 +68,15 @@ function nameOf(
   return id ? (names.get(id.toString()) ?? '') : '';
 }
 
-// An edit can store an empty payee, so it counts as missing.
+// A row switched from an expense to a transfer can keep its old payee, which
+// would make the transfer read as an expense. So a transfer always names its
+// destination account and ignores the stored payee.
 function payeeText(tx: CsvExportTransaction, names: CsvExportNames): string {
-  if (tx.payee) {
-    return tx.payee;
-  }
   if (tx.type !== TransactionType.TRANSFER) {
-    return '';
+    return tx.payee ?? '';
   }
   const destination = nameOf(names.accounts, tx.transferAccountId);
-  return destination ? `Transfer to ${destination}` : '';
+  return destination ? `Transfer to ${destination}` : 'Transfer';
 }
 
 /** One CSV line in CSV_EXPORT_HEADER order, without a line terminator. */

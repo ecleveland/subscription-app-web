@@ -680,6 +680,52 @@ describe('BusinessPage', () => {
       expect(exportButton()).toBeEnabled();
     });
 
+    it('does not name the file "all" when the picked label is gone', async () => {
+      const user = userEvent.setup();
+      const { rerender } = render(<BusinessPage />);
+      await within(section('Reimbursements')).findByText('Kiln parts');
+      await user.selectOptions(screen.getByLabelText('Business label'), 'l1');
+
+      // A refetch comes back without the picked label.
+      labelsState = { labels: [labels[1]], loading: false, error: null };
+      rerender(<BusinessPage />);
+      await user.click(exportButton());
+
+      expect(downloadTransactionsCsv).toHaveBeenCalledWith(
+        expect.objectContaining({ labelId: 'l1' }),
+        `business-label-${thisYear}.csv`,
+      );
+    });
+
+    describe('just after the UTC new year, in a timezone behind UTC', () => {
+      beforeEach(() => {
+        vi.stubEnv('TZ', 'America/Los_Angeles');
+        // Only Date is faked, so userEvent and waitFor keep real timers.
+        vi.useFakeTimers({ toFake: ['Date'] });
+        vi.setSystemTime(new Date('2027-01-01T03:00:00Z'));
+      });
+
+      afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+      });
+
+      it('defaults to the UTC year', async () => {
+        // The local year is still the old one, so a local year would fail here.
+        expect(new Date().getFullYear()).toBe(2026);
+        const user = userEvent.setup();
+        await renderLoaded();
+
+        expect(screen.getByLabelText('Year')).toHaveValue('2027');
+        await user.click(exportButton());
+
+        expect(downloadTransactionsCsv).toHaveBeenCalledWith(
+          { labelId: 'any', dateFrom: '2027-01-01', dateTo: '2027-12-31' },
+          'business-all-2027.csv',
+        );
+      });
+    });
+
     it('hides the controls when the household has no labels', () => {
       labelsState = { labels: [], loading: false, error: null };
       render(<BusinessPage />);

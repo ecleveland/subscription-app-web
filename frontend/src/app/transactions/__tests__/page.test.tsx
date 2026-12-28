@@ -589,6 +589,44 @@ describe('TransactionsPage', () => {
       ]);
     });
 
+    // One filter at a time, because changing a second one would hide a filter
+    // that does not update the list and the export by itself.
+    it('lists and exports by account when only the account is picked', async () => {
+      mockList([txn]);
+      const user = userEvent.setup();
+      render(<TransactionsPage />);
+      await screen.findByText('-$42.00');
+
+      await user.selectOptions(screen.getByLabelText('Filter by account'), 'a1');
+      await user.click(exportButton());
+
+      expect(vi.mocked(downloadTransactionsCsv).mock.calls).toStrictEqual([
+        [{ accountId: 'a1' }, 'transactions.csv'],
+      ]);
+      expect(vi.mocked(listTransactions).mock.calls.at(-1)?.[0]).toMatchObject({
+        accountId: 'a1',
+      });
+    });
+
+    it('lists and exports by category when only the category is picked', async () => {
+      mockList([txn]);
+      const user = userEvent.setup();
+      render(<TransactionsPage />);
+      await screen.findByText('-$42.00');
+      const categoryFilter = screen.getByLabelText('Filter by category');
+      await within(categoryFilter).findByRole('option', { name: 'Groceries' });
+
+      await user.selectOptions(categoryFilter, 'c1');
+      await user.click(exportButton());
+
+      expect(vi.mocked(downloadTransactionsCsv).mock.calls).toStrictEqual([
+        [{ categoryId: 'c1' }, 'transactions.csv'],
+      ]);
+      expect(vi.mocked(listTransactions).mock.calls.at(-1)?.[0]).toMatchObject({
+        categoryId: 'c1',
+      });
+    });
+
     it('sends the filters seeded from the URL', async () => {
       searchParamsState = new URLSearchParams(
         'labelId=any&recurringId=r1&dateFrom=2026-10-01&dateTo=2026-10-31',
